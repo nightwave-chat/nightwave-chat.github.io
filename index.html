@@ -195,6 +195,12 @@ header{
 #ringBox .rno{background:#d63b3b}
 #ringBox .rmore{font-size:12px; color:var(--dim); margin-top:12px}
 #callBar.ringing .t b{color:#fff; animation:pulse 1s infinite}
+
+.tk{display:inline-flex; margin-inline-start:5px; vertical-align:-2px; opacity:.65}
+.tk svg{width:15px; height:11px; stroke:#fff; fill:none; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round}
+.tk svg + svg{margin-inline-start:-8px}
+.tk.read{opacity:1}
+.tk.read svg{stroke:#7be3ff}
 </style>
 </head>
 <body>
@@ -314,7 +320,10 @@ header{
    Voice calls are WebRTC audio (DTLS-SRTP) with a safety-code check.
    ============================================================ */
 
-var MAX_SLOTS = 8;
+var MAX_SLOTS = 16;   /* broker id space; ghost ids can use some of it for up to a minute */
+var MAX_LIVE = 8;     /* people allowed in the room at once, counted from live connections only */
+var HB_MS = 4000, HB_DEAD = 15000;
+var CID = localStorage.getItem("nwc.cid") || (function(){ var v = Math.random().toString(36).slice(2,12) + Date.now().toString(36); try{ localStorage.setItem("nwc.cid", v); }catch(e){} return v; })();
 var CHUNK = 16000;
 var MAX_BYTES = 6 * 1024 * 1024;
 
@@ -427,6 +436,7 @@ $("#langBtn").onclick = function(){
 
 /* ---------------- crypto ---------------- */
 var S = {
+  seen:new Map(), cids:new Map(), joinTs:0, grace:0, hbTimer:null,
   room:null, pass:null, name:null, slot:null, peer:null, tag:null,
   key:null, conns:new Map(), names:new Map(), tried:new Map(),
   inCall:false, mic:null, calls:new Map(), callPeers:new Set(), rec:null, recChunks:[], recT0:0, recTimer:null,
@@ -499,7 +509,7 @@ function renderMembers(){
   S.conns.forEach(function(c, pid){ rows.push({ id:pid, name:S.names.get(pid) || (lang==="ar"?"ضيف":"Guest"), me:false, call:S.callPeers.has(pid) }); });
   box.innerHTML = "";
   rows.forEach(function(r){
-    var d = el("div","mem");
+    var d = el("div","mem" + (r.me ? " self" : ""));
     d.appendChild(el("span","av", initial(r.name)));
     d.appendChild(el("span","nm", r.name));
     if(r.me) d.appendChild(el("span","me", t("youTag")));
@@ -521,12 +531,17 @@ function rand(n, len){
 }
 function cleanRoom(v){ return (v||"").toLowerCase().replace(/[^a-z0-9]/g,"").slice(0,24); }
 
+var AUTO = false, AUTONAME = false;
 (function prefill(){
-  var h = location.hash.replace(/^#/,"");
-  var p = new URLSearchParams(h);
-  if(p.get("r")) $("#inRoom").value = cleanRoom(p.get("r"));
-  if(p.get("p")) $("#inPass").value = p.get("p");
-  $("#inName").value = localStorage.getItem("nwc.name") || "";
+  var p = new URLSearchParams(location.hash.replace(/^#/,""));
+  var q = new URLSearchParams(location.search);
+  var r = p.get("r") || q.get("r"), pw = p.get("p") || q.get("p");
+  if(r) $("#inRoom").value = cleanRoom(r);
+  if(pw) $("#inPass").value = pw;
+  var stored = localStorage.getItem("nwc.name") || "";
+  if(!stored && r && pw){ stored = (lang === "ar" ? "ضيف " : "Guest ") + (10 + Math.floor(Math.random()*90)); AUTONAME = true; }
+  $("#inName").value = stored;
+  AUTO = !!(r && pw && cleanRoom(r) && pw.length >= 4);
 })();
 
 $("#btnNew").onclick = function(){
@@ -558,22 +573,27 @@ function start(){
   if(!room){ err(t("needRoom")); return; }
   if(pass.length < 4){ err(t("needPass")); return; }
   err("");
-  S.room = room; S.pass = pass; S.name = name;
-  localStorage.setItem("nwc.name", name);
+  S.room = room; S.pass = pass; S.name = name; S.joinTs = Date.now();
+  if(!AUTONAME) localStorage.setItem("nwc.name", name);
+  try{ history.replaceState(null, "", location.pathname + "?r=" + encodeURIComponent(room) + "&p=" + encodeURIComponent(pass) + "#r=" + encodeURIComponent(room) + "&p=" + encodeURIComponent(pass)); }catch(e){}
   $("#roomLabel").textContent = "#" + room;
   hide("#joinScreen"); show("#chatScreen"); $("#langBtn").classList.add("hidden");
   updateStatus();
 
   Promise.all([deriveKey(pass, room), sha256("nwc1:" + room)]).then(function(r){
     S.key = r[0]; S.tag = r[1].slice(0,16);
-    return claimSlot(1);
+    return claimWithRetry(0);
   }).then(function(slot){
+    if(slot === -1){ backToJoin(t("badServer")); return; }
     if(!slot){ err(t("full")); backToJoin(t("full")); return; }
     S.slot = slot;
+    try{ localStorage.setItem("nwc.s." + S.tag, String(slot)); }catch(e){}
     updateStatus();
     toastSys((lang==="ar" ? "إنت رقم " : "You are #") + slot + (lang==="ar" ? " في الغرفة" : " in the room"));
     S.dialTimer = setInterval(dial, 2500);
     dial();
+    if(S.hbTimer) clearInterval(S.hbTimer);
+    S.hbTimer = setInterval(heartbeat, HB_MS);
   }).catch(function(e){
     console.error(e);
     backToJoin(t("badServer"));
@@ -588,7 +608,20 @@ function backToJoin(msg){
   err(msg || "");
 }
 
-function claimSlot(slot){
+function claimWithRetry(n){
+  /* try the seat this device had last time first: fewer broker connections, and a returning person gets their own seat back */
+  var pref = parseInt(localStorage.getItem("nwc.s." + S.tag) || "1", 10);
+  if(!(pref >= 1 && pref <= MAX_SLOTS)) pref = 1;
+  return claimSlot(pref).then(function(s){ return (s === null && pref > 1) ? claimSlot(1) : s; }).then(function(s){
+    if(s === -1 && n < 2){
+      toastSys(t("connecting"));
+      return new Promise(function(r){ setTimeout(r, 4000); }).then(function(){ return claimWithRetry(n + 1); });
+    }
+    return s;
+  });
+}
+function claimSlot(slot, tries){
+  tries = tries || 0;
   if(slot > MAX_SLOTS) return Promise.resolve(null);
   return new Promise(function(resolve){
     var p;
@@ -597,7 +630,7 @@ function claimSlot(slot){
     var timer = setTimeout(function(){
       if(settled) return; settled = true;
       try{ p.destroy(); }catch(e){}
-      resolve(null);
+      resolve(-1);
     }, 15000);
 
     p.on("open", function(){
@@ -611,7 +644,8 @@ function claimSlot(slot){
         settled = true; clearTimeout(timer);
         try{ p.destroy(); }catch(_){}
         if(e && e.type === "unavailable-id") resolve(claimSlot(slot + 1));
-        else if(e && (e.type === "network" || e.type === "server-error" || e.type === "socket-error")) resolve(null);
+        else if(e && (e.type === "network" || e.type === "server-error" || e.type === "socket-error")) resolve(-1);
+        else if(tries < 2) setTimeout(function(){ resolve(claimSlot(slot, tries + 1)); }, 1200);
         else resolve(claimSlot(slot + 1));
       } else runtimeError(e);
     });
@@ -632,7 +666,7 @@ function tryReconnect(){
   try{ S.peer.destroy(); }catch(e){}
   S.peer = null;
   claimSlot(slot).then(function(s){
-    if(s){ S.slot = s; dial(); updateStatus(); }
+    if(s > 0){ S.slot = s; dial(); updateStatus(); }
     else setTimeout(tryReconnect, 6000);
   });
 }
@@ -676,19 +710,20 @@ function wireConn(c){
     S.conns.set(c.peer, c);
     S.names.set(c.peer, S.names.get(c.peer) || (lang==="ar"?"ضيف":"Guest"));
     updateStatus();
-    send(c.peer, { t:"hello", name:S.name, slot:S.slot });
+    S.seen.set(c.peer, Date.now());
+    send(c.peer, { t:"hello", name:S.name, slot:S.slot, cid:CID, ts:S.joinTs });
     if(S.inCall) send(c.peer, { t:"callhello" });
   });
   c.on("data", function(d){ onFrame(c.peer, d); });
-  c.on("close", function(){ dropConn(c.peer); });
-  c.on("error", function(){ dropConn(c.peer); });
+  c.on("close", function(){ if(S.conns.get(c.peer) === c) dropConn(c.peer); });
+  c.on("error", function(){ if(S.conns.get(c.peer) === c) dropConn(c.peer); });
 }
-function dropConn(peerId){
+function dropConn(peerId, silent){
   if(!S.conns.has(peerId)) return;
-  S.conns.delete(peerId);
+  S.conns.delete(peerId); S.seen.delete(peerId); S.cids.delete(peerId);
   var nm = S.names.get(peerId);
   S.names.delete(peerId);
-  toastSys((nm || (lang==="ar"?"ضيف":"Guest")) + " " + t("leftRoom"));
+  if(!silent) toastSys((nm || (lang==="ar"?"ضيف":"Guest")) + " " + t("leftRoom"));
   updateStatus();
   S.callPeers.delete(peerId);
   onRingCancel(peerId);
@@ -710,6 +745,7 @@ function broadcast(obj){
 /* ---------------- receive ---------------- */
 function onFrame(peerId, d){
   var u;
+  S.seen.set(peerId, Date.now());
   if(d instanceof ArrayBuffer) u = new Uint8Array(d);
   else if(d && d.buffer) u = new Uint8Array(d.buffer);
   else return;
@@ -731,16 +767,45 @@ function wrongKeyNotice(peerId){
 
 function handle(peerId, o){
   if(!o || !o.t) return;
+  if(o.t === "ping"){ return; }
+  if(o.t === "full"){ backToJoin(t("full")); return; }
   if(o.t === "hello"){
+    var isRename = S.names.has(peerId) && S.cids.get(peerId) === o.cid && o.rename;
+    /* the same person coming back: drop their own stale entry, never count them twice */
+    if(o.cid){
+      Array.from(S.cids.keys()).forEach(function(pid){
+        if(pid !== peerId && S.cids.get(pid) === o.cid){
+          var oc = S.conns.get(pid); dropConn(pid, true); try{ if(oc) oc.close(); }catch(e){}
+        }
+      });
+      S.cids.set(peerId, o.cid);
+    }
+    /* capacity: only live connections count; only a newer arrival can be refused */
+    if(S.conns.size > MAX_LIVE - 1 && (o.ts || 0) >= (S.joinTs || 0) && !isRename){
+      send(peerId, { t:"full" });
+      var rc = S.conns.get(peerId);
+      setTimeout(function(){ dropConn(peerId, true); try{ if(rc) rc.close(); }catch(e){} }, 500);
+      return;
+    }
     S.names.set(peerId, (o.name || (lang==="ar"?"ضيف":"Guest")).slice(0,24));
-    var first = toastSys(S.names.get(peerId) + " " + t("joinedRoom"));
-    setTimeout(function(){ if(first && first.parentNode) first.remove(); }, 2500);
+    if(!isRename){
+      var first = toastSys(S.names.get(peerId) + " " + t("joinedRoom"));
+      setTimeout(function(){ if(first && first.parentNode) first.remove(); }, 2500);
+    }
     updateStatus();
     if(S.inCall){ send(peerId, { t:"callhello" }); maintainCalls(); }
     return;
   }
-  if(o.t === "msg"){ addMsg(peerId, o.text); return; }
-  if(o.t === "meta"){ prepTransfer(peerId, o); return; }
+  if(o.t === "msg"){
+    addMsg(peerId, o.text); msgSound();
+    if(o.id){ S.unread.push({ peer:peerId, id:o.id }); flushRead(); }
+    return;
+  }
+  if(o.t === "read"){
+    (o.ids || []).forEach(function(id){ var r = S.out.get(id); if(r){ r.got.add(peerId); paintTick(r); } });
+    return;
+  }
+  if(o.t === "meta"){ prepTransfer(peerId, o); msgSound(); return; }
   if(o.t === "callhello"){ S.callPeers.add(peerId); maintainCalls(); renderMembers(); return; }
   if(o.t === "ring"){ onRing(peerId, o); return; }
   if(o.t === "ringcancel"){ onRingCancel(peerId); return; }
@@ -758,12 +823,57 @@ function addMsg(peerId, text, mine){
   $("#messages").appendChild(m); scrollDown();
   return m;
 }
+var TICK = '<svg viewBox="0 0 16 12"><path d="M1.5 6.5l4 4L14 1.5"/></svg>';
+S.out = new Map();   /* my message id -> { el, want:Set, got:Set } */
+S.unread = [];       /* ids of messages I received but have not shown yet */
+function mkId(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+function paintTick(rec){
+  var tk = rec.el.querySelector(".tk"); if(!tk) return;
+  var all = rec.want.size > 0 && Array.from(rec.want).every(function(x){ return rec.got.has(x); });
+  var seen = Array.from(rec.want).filter(function(x){ return rec.got.has(x); }).length;
+  tk.className = "tk" + (all ? " read" : "");
+  tk.innerHTML = all ? TICK + TICK : TICK;
+  tk.title = all ? (lang==="ar" ? "اتشافت" : "Seen") : (rec.want.size > 1 && seen ? (seen + "/" + rec.want.size) : (lang==="ar" ? "اتبعتت" : "Sent"));
+}
 function sendText(){
   var v = $("#inMsg").value.trim();
   if(!v) return;
   $("#inMsg").value = "";
-  addMsg(null, v, true);
-  broadcast({ t:"msg", text:v });
+  var m = addMsg(null, v, true), id = mkId();
+  var tk = el("span","tk"); m.querySelector(".time").appendChild(tk);
+  var rec = { el:m, want:new Set(S.conns.keys()), got:new Set() };
+  S.out.set(id, rec); paintTick(rec);
+  broadcast({ t:"msg", text:v, id:id });
+}
+function pageSeen(){ return document.visibilityState === "visible" && (!document.hasFocus || document.hasFocus()); }
+function flushRead(){
+  if(!S.unread.length || !pageSeen()) return;
+  var by = {};
+  S.unread.forEach(function(u){ (by[u.peer] = by[u.peer] || []).push(u.id); });
+  S.unread = [];
+  Object.keys(by).forEach(function(pid){ send(pid, { t:"read", ids:by[pid] }); });
+}
+window.addEventListener("focus", flushRead);
+document.addEventListener("visibilitychange", flushRead);
+["pointerdown","keydown","touchstart"].forEach(function(ev){ window.addEventListener(ev, function(){ flushRead(); audioWake(); }, { passive:true }); });
+function audioWake(){
+  try{
+    var C = window.AudioContext || window.webkitAudioContext; if(!C) return;
+    if(!RA.ctx) RA.ctx = new C();
+    if(RA.ctx.state === "suspended" && RA.ctx.resume) RA.ctx.resume();
+  }catch(e){}
+}
+function msgSound(){
+  try{
+    var ctx = RA.ctx; if(!ctx || ctx.state !== "running") return;
+    var t0 = ctx.currentTime;
+    [[880,0],[1175,0.09]].forEach(function(n){
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "sine"; o.frequency.value = n[0]; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.0001, t0+n[1]); g.gain.exponentialRampToValueAtTime(0.2, t0+n[1]+0.015); g.gain.exponentialRampToValueAtTime(0.0001, t0+n[1]+0.17);
+      o.start(t0+n[1]); o.stop(t0+n[1]+0.2);
+    });
+  }catch(e){}
 }
 
 /* ---------------- transfers ---------------- */
@@ -1190,10 +1300,51 @@ $("#btnMembers").innerHTML = ICONS.users + '<span class="cnt" id="memCnt">1</spa
 $("#btnMembers").onclick = function(){ $("#members").classList.toggle("open"); };
 $("#messages").addEventListener("click", function(){ $("#members").classList.remove("open"); });
 
+
+/* ---------------- presence: heartbeat, cleanup, rejoin ---------------- */
+function heartbeat(){
+  if(!S.peer || S.closed) return;
+  try{ broadcast({ t:"ping" }); }catch(e){}
+  var now = Date.now();
+  if(now < S.grace) return;
+  Array.from(S.conns.keys()).forEach(function(pid){
+    if(now - (S.seen.get(pid) || 0) > HB_DEAD){
+      var c = S.conns.get(pid); dropConn(pid); try{ if(c) c.close(); }catch(e){}
+    }
+  });
+}
+function leaveNow(){
+  try{ if(S.peer && S.peer.open) broadcast({ t:"bye" }); }catch(e){}
+  S.left = true;
+  setTimeout(function(){ try{ if(S.peer) S.peer.destroy(); }catch(e){} }, 120);
+}
+window.addEventListener("pagehide", function(){ if(S.room && S.slot) leaveNow(); });
+window.addEventListener("pageshow", function(e){ if(e.persisted && S.left){ location.reload(); } });
+document.addEventListener("visibilitychange", function(){
+  if(!S.room || !S.slot || S.left) return;
+  if(document.visibilityState === "visible"){
+    S.grace = Date.now() + 8000;
+    try{ if(S.peer && S.peer.disconnected && !S.peer.destroyed) S.peer.reconnect(); }catch(e){}
+    try{ broadcast({ t:"ping" }); }catch(e){}
+    dial();
+  } else { try{ broadcast({ t:"ping" }); }catch(e){} }
+});
+$("#memList").addEventListener("click", function(e){
+  var row = e.target.closest ? e.target.closest(".mem.self") : null;
+  if(!row) return;
+  var n = prompt(lang === "ar" ? "اسمك" : "Your name", S.name);
+  n = (n || "").trim().slice(0,24);
+  if(!n || n === S.name) return;
+  S.name = n; localStorage.setItem("nwc.name", n); AUTONAME = false;
+  broadcast({ t:"hello", name:S.name, slot:S.slot, cid:CID, ts:S.joinTs, rename:true });
+  renderMembers();
+});
+
 /* ---------------- invite ---------------- */
 function inviteLink(){
-  var base = location.href.split("#")[0];
-  return base + "#r=" + encodeURIComponent(S.room) + "&p=" + encodeURIComponent(S.pass);
+  var base = location.origin + location.pathname;
+  var qs = "r=" + encodeURIComponent(S.room) + "&p=" + encodeURIComponent(S.pass);
+  return base + "?" + qs + "#" + qs;
 }
 function renderInviteText(){
   if(!S.room) return;
@@ -1230,7 +1381,7 @@ $("#btnLeave").onclick = function(){
   if(S.dialTimer) clearInterval(S.dialTimer);
   setTimeout(function(){
     try{ S.peer.destroy(); }catch(e){}
-    setTimeout(function(){ location.hash = ""; location.reload(); }, 200);
+    setTimeout(function(){ location.replace(location.pathname); }, 200);
   }, 250);
 };
 
@@ -1251,6 +1402,7 @@ $("#btnHang").innerHTML = ICONS.hang;
 if(location.search.indexOf("debug") >= 0) window.__nwc = S;
 applyLang();
 $("#inRoom").value = $("#inRoom").value || "";
+if(AUTO) setTimeout(start, 50);
 })();
 </script>
 </body>
